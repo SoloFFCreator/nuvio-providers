@@ -5,6 +5,41 @@ type ImdbSuggestionResponse = {
   d?: Array<{ id?: string; l?: string }>;
 };
 
+const METADATA_CACHE_TTL_MS = 5 * 60 * 1000;
+const MAL_PAGE_TIMEOUT_MS = 10_000;
+const metadataCache = new Map<string, { value: MediaMetadata; expiresAt: number }>();
+
+function getCachedMetadata(key: string): MediaMetadata | undefined {
+  const cached = metadataCache.get(key);
+  if (!cached) return undefined;
+  if (cached.expiresAt <= Date.now()) {
+    metadataCache.delete(key);
+    return undefined;
+  }
+  return cached.value;
+}
+
+function cacheMetadata(key: string, value: MediaMetadata): MediaMetadata {
+  metadataCache.set(key, { value, expiresAt: Date.now() + METADATA_CACHE_TTL_MS });
+  return value;
+}
+
+async function fetchWithTransientRetry(url: string, init: RequestInit, attempts = 2): Promise<Response> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      const response = await fetch(url, init);
+      const retryable = response.status === 408 || response.status === 425 || response.status === 429 || response.status >= 500;
+      if (!retryable || attempt === attempts - 1) return response;
+    } catch (error) {
+      lastError = error;
+      if (attempt === attempts - 1) throw error;
+    }
+    await new Promise(resolve => setTimeout(resolve, 150 * (attempt + 1)));
+  }
+  throw lastError ?? new Error("metadata request failed");
+}
+
 function uniqueTitles(values: Array<string | null | undefined>): string[] {
   const seen = new Set<string>();
   const results: string[] = [];
@@ -42,7 +77,7 @@ async function fetchJson<T>(url: string): Promise<T> {
   return (await response.json()) as T;
 }
 
-async function fetchText(url: string): Promise<string> {
+async function fetchText(url: string, timeoutMs = 12_000): Promise<string> {
   let response: Response;
   try {
     response = await fetch(url, {
@@ -51,7 +86,7 @@ async function fetchText(url: string): Promise<string> {
         "Accept-Language": "en-US,en;q=0.9",
         "User-Agent": "NuvioStreamAPI/1.0",
       },
-      signal: AbortSignal.timeout(12_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch {
     throw new StreamApiError(502, "metadata_lookup_failed", "The metadata provider could not be reached.");
@@ -69,6 +104,21 @@ function extractOgTitle(html: string): string | null {
   const propertyFirst = html.match(/<meta\b(?=[^>]*\bproperty=["']og:title["'])[^>]*\bcontent=["']([^"']+)["'][^>]*>/i);
   const contentFirst = html.match(/<meta\b(?=[^>]*\bcontent=["']([^"']+)["'])[^>]*\bproperty=["']og:title["'][^>]*>/i);
   return decodeHtml(propertyFirst?.[1] ?? contentFirst?.[1] ?? "").trim() || null;
+}
+
+function extractDocumentTitle(html: string): string | null {
+  const match = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  return decodeHtml(match?.[1] ?? "").replace(/\s+/g, " ").trim() || null;
+}
+
+async function resolveMalPageMetadata(malId: number): Promise<MediaMetadata | undefined> {
+  try {
+    const html = await fetchText(`https://myanimelist.net/anime/${malId}`, MAL_PAGE_TIMEOUT_MS);
+    const title = extractOgTitle(html) ?? extractDocumentTitle(html);
+    return title ? { primaryTitle: title, titles: [title] } : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export async function resolveTmdbMetadata(tmdbId: number, type: MediaType): Promise<MediaMetadata> {
@@ -89,8 +139,11 @@ export async function resolveImdbMetadata(imdbId: string): Promise<MediaMetadata
 }
 
 async function resolveAnilistMetadata(anilistId: number): Promise<MediaMetadata> {
+  const cacheKey = `anilist:${anilistId}`;
+  const cached = getCachedMetadata(cacheKey);
+  if (cached) return cached;
   try {
-    const response = await fetch("https://graphql.anilist.co", {
+    const response = await fetchWithTransientRetry("https://graphql.anilist.co", {
       method: "POST",
       headers: { Accept: "application/json", "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -103,7 +156,7 @@ async function resolveAnilistMetadata(anilistId: number): Promise<MediaMetadata>
       const payload = (await response.json()) as { data?: { Media?: { idMal?: number | null; title?: { romaji?: string | null; english?: string | null; native?: string | null } } } };
       const media = payload.data?.Media;
       const titles = uniqueTitles([media?.title?.english, media?.title?.romaji, media?.title?.native]);
-      if (media && titles.length > 0) return { primaryTitle: titles[0], titles, malId: media.idMal ?? undefined };
+      if (media && titles.length > 0) return cacheMetadata(cacheKey, { primaryTitle: titles[0], titles, malId: media.idMal ?? undefined });
     }
   } catch {
     // Report the stable metadata error below.
@@ -112,9 +165,12 @@ async function resolveAnilistMetadata(anilistId: number): Promise<MediaMetadata>
 }
 
 async function resolveMalMetadata(malId: number): Promise<MediaMetadata> {
+  const cacheKey = `mal:${malId}`;
+  const cached = getCachedMetadata(cacheKey);
+  if (cached) return cached;
   // Prefer Jikan, then use AniList's public GraphQL mirror when Jikan is unavailable.
   try {
-    const res = await fetch(`https://api.jikan.moe/v4/anime/${malId}`, {
+    const res = await fetchWithTransientRetry(`https://api.jikan.moe/v4/anime/${malId}`, {
       headers: { Accept: "application/json", "User-Agent": "NuvioStreamAPI/1.0" },
       signal: AbortSignal.timeout(12_000),
     });
@@ -126,14 +182,14 @@ async function resolveMalMetadata(malId: number): Promise<MediaMetadata> {
         anime?.title,
         ...(anime?.titles?.map(t => t.title) ?? []),
       ]);
-      if (titles.length > 0) return { primaryTitle: titles[0], titles };
+      if (titles.length > 0) return cacheMetadata(cacheKey, { primaryTitle: titles[0], titles });
     }
   } catch {
     // Fall through to AniList.
   }
 
   try {
-    const response = await fetch("https://graphql.anilist.co", {
+    const response = await fetchWithTransientRetry("https://graphql.anilist.co", {
       method: "POST",
       headers: { Accept: "application/json", "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -146,11 +202,14 @@ async function resolveMalMetadata(malId: number): Promise<MediaMetadata> {
       const payload = (await response.json()) as { data?: { Media?: { title?: { romaji?: string | null; english?: string | null; native?: string | null } } } };
       const title = payload.data?.Media?.title;
       const titles = uniqueTitles([title?.english, title?.romaji, title?.native]);
-      if (titles.length > 0) return { primaryTitle: titles[0], titles };
+      if (titles.length > 0) return cacheMetadata(cacheKey, { primaryTitle: titles[0], titles });
     }
   } catch {
     // Report the same stable metadata error below.
   }
+
+  const malPageMetadata = await resolveMalPageMetadata(malId);
+  if (malPageMetadata) return cacheMetadata(cacheKey, malPageMetadata);
 
   throw new StreamApiError(404, "mal_not_found", "No title was found for the supplied MAL ID.");
 }

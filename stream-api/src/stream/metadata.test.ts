@@ -23,6 +23,16 @@ describe("TMDB and IMDb metadata resolution", () => {
     expect(fetchMock).toHaveBeenCalledWith("https://www.themoviedb.org/tv/210942?language=en-US", expect.any(Object));
   });
 
+  it("keeps the original Ranma 1/2 TMDB title distinct from the 2024 remake", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      mockHtmlResponse('<meta property="og:title" content="Ranma ½">')
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(resolveTmdbMetadata(57706, "tv")).resolves.toEqual({ primaryTitle: "Ranma ½", titles: ["Ranma ½"] });
+    expect(fetchMock).toHaveBeenCalledWith("https://www.themoviedb.org/tv/57706?language=en-US", expect.any(Object));
+  });
+
   it("resolves an IMDb suggestion record and dispatches a TMDB request", async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(mockJsonResponse({ d: [{ id: "tt22297722", l: "Lookism" }] }))
@@ -43,6 +53,7 @@ describe("TMDB and IMDb metadata resolution", () => {
   it("falls back to AniList when Jikan cannot resolve a MAL identifier", async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(mockJsonResponse({ error: "rate limited" }, 429))
+      .mockResolvedValueOnce(mockJsonResponse({ error: "rate limited" }, 429))
       .mockResolvedValueOnce(mockJsonResponse({ data: { Media: { title: { romaji: "Ranma 1/2", english: "Ranma ½" } } } }));
     vi.stubGlobal("fetch", fetchMock);
 
@@ -50,6 +61,20 @@ describe("TMDB and IMDb metadata resolution", () => {
       primaryTitle: "Ranma ½",
       titles: ["Ranma ½", "Ranma 1/2"],
     });
-    expect(fetchMock.mock.calls[1]?.[0]).toBe("https://graphql.anilist.co");
+    expect(fetchMock.mock.calls[2]?.[0]).toBe("https://graphql.anilist.co");
+  });
+
+  it("uses the public MAL page when both JSON metadata providers are unavailable", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(mockJsonResponse({ error: "not found" }, 404))
+      .mockResolvedValueOnce(mockJsonResponse({ data: { Media: null } }))
+      .mockResolvedValueOnce(mockHtmlResponse('<meta property="og:title" content="A Valid MAL Title">'));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(resolveMetadata({ malId: 123456, type: "tv" })).resolves.toEqual({
+      primaryTitle: "A Valid MAL Title",
+      titles: ["A Valid MAL Title"],
+    });
+    expect(fetchMock.mock.calls[2]?.[0]).toBe("https://myanimelist.net/anime/123456");
   });
 });
